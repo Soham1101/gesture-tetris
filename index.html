@@ -1,0 +1,833 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Gesture Tetris</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: #05070c;
+    overflow: hidden;
+    height: 100%;
+  }
+  /* camera sits as a window in the bottom-right corner; the board gets the
+     full screen — same layout as the tulip field demo */
+  #webcamVideo {
+    position: absolute;
+    bottom: 16px;
+    right: 16px;                 /* switch to `left: 16px` for the other corner */
+    width: 30vw;                 /* size of the video window */
+    transform: scaleX(-1);       /* mirrored selfie view */
+    border-radius: 8px;
+    z-index: 2;
+  }
+  #tetrisCanvas {
+    position: absolute;
+    top: 0;
+    left: 0;
+    z-index: 1;
+  }
+  /* hand-tracking overlay drawn on top of the camera window */
+  #handOverlay {
+    position: absolute;
+    bottom: 16px;
+    right: 16px;                 /* keep in sync with #webcamVideo */
+    width: 30vw;
+    z-index: 3;
+    pointer-events: none;
+  }
+  #hud {
+    position: absolute;
+    bottom: 12px;
+    left: 12px;
+    z-index: 2;
+    color: #a8d9a0;
+    font: 12px/1.6 monospace;
+    background: rgba(0,0,0,.55);
+    padding: 8px 12px;
+    border-radius: 6px;
+    white-space: pre;
+    user-select: none;
+  }
+  #gestureFlash {
+    position: absolute;
+    top: 0; left: 0; width: 100vw; height: 100vh;
+    z-index: 4;
+    pointer-events: none;
+  }
+  #sensitivityPanel {
+    position: absolute;
+    top: 12px;
+    left: 12px;
+    z-index: 2;
+    color: #a8d9a0;
+    font: 12px/1.6 monospace;
+    background: rgba(0,0,0,.55);
+    padding: 8px 12px;
+    border-radius: 6px;
+    user-select: none;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    width: 200px;
+  }
+  #sensitivityPanel input[type="range"] {
+    width: 100%;
+    accent-color: #ffcf5e;
+  }
+</style>
+</head>
+<body>
+
+<video id="webcamVideo" autoplay muted playsinline></video>
+<canvas id="handOverlay"></canvas>
+<canvas id="tetrisCanvas"></canvas>
+<canvas id="gestureFlash"></canvas>
+<div id="hud"></div>
+<div id="sensitivityPanel">
+  <label for="sensitivitySlider">sensitivity: <span id="sensitivityValue">65%</span>  [ / ]</label>
+  <input type="range" id="sensitivitySlider" min="10" max="100" value="65">
+</div>
+
+<script type="module">
+import { HandLandmarker, FilesetResolver } from
+  'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs';
+
+/* =========================================================================
+   TWEAKABLE PARAMETERS
+   ========================================================================= */
+const BOARD = { cols: 10, rows: 20 };
+
+const COLORS = {
+  I: '#4dd9ec', O: '#f5c400', T: '#c07be0',
+  S: '#4be07a', Z: '#e0475a', J: '#5a86f0', L: '#f0872f',
+};
+
+// each piece: 4 rotation states, cells given as [x,y] inside a 4x4 box
+const SHAPES = {
+  I: [
+    [[0,1],[1,1],[2,1],[3,1]],
+    [[2,0],[2,1],[2,2],[2,3]],
+    [[0,2],[1,2],[2,2],[3,2]],
+    [[1,0],[1,1],[1,2],[1,3]],
+  ],
+  O: [
+    [[1,0],[2,0],[1,1],[2,1]],
+    [[1,0],[2,0],[1,1],[2,1]],
+    [[1,0],[2,0],[1,1],[2,1]],
+    [[1,0],[2,0],[1,1],[2,1]],
+  ],
+  T: [
+    [[1,0],[0,1],[1,1],[2,1]],
+    [[1,0],[1,1],[2,1],[1,2]],
+    [[0,1],[1,1],[2,1],[1,2]],
+    [[1,0],[0,1],[1,1],[1,2]],
+  ],
+  S: [
+    [[1,0],[2,0],[0,1],[1,1]],
+    [[1,0],[1,1],[2,1],[2,2]],
+    [[1,0],[2,0],[0,1],[1,1]],
+    [[1,0],[1,1],[2,1],[2,2]],
+  ],
+  Z: [
+    [[0,0],[1,0],[1,1],[2,1]],
+    [[2,0],[1,1],[2,1],[1,2]],
+    [[0,0],[1,0],[1,1],[2,1]],
+    [[2,0],[1,1],[2,1],[1,2]],
+  ],
+  J: [
+    [[0,0],[0,1],[1,1],[2,1]],
+    [[1,0],[2,0],[1,1],[1,2]],
+    [[0,1],[1,1],[2,1],[2,2]],
+    [[1,0],[1,1],[0,2],[1,2]],
+  ],
+  L: [
+    [[2,0],[0,1],[1,1],[2,1]],
+    [[1,0],[1,1],[1,2],[2,2]],
+    [[0,1],[1,1],[2,1],[0,2]],
+    [[0,0],[1,0],[1,1],[1,2]],
+  ],
+};
+const PIECE_TYPES = Object.keys(SHAPES);
+
+const SCORE_TABLE = [0, 100, 300, 500, 800];   // by lines cleared at once
+
+const FIST = {
+  // a finger counts as curled when its tip sits this close to the wrist,
+  // relative to how far its own knuckle sits from the wrist — ratio-based,
+  // so it doesn't matter how big the hand looks on screen
+  curlRatioThreshold: 1.15,
+  fingersRequired: 3,       // out of 4 (index, middle, ring, pinky)
+};
+
+const GRAB = {
+  // LEFT/RIGHT is a continuous slide: the piece's column tracks your fist's
+  // horizontal position relative to where you grabbed, scaled so dragging
+  // `handspansForFullBoard` hand-lengths crosses the whole board — no need
+  // to release and re-grab partway across.
+  handspansForFullBoard: 7,
+  // ROTATE/DROP stay discrete steps, as a ratio of the hand's own
+  // wrist->knuckle length. All values below are overwritten immediately by
+  // the sensitivity slider — these are just fallbacks.
+  verticalStepRatio: 0.4,
+  minStepCooldownMs: 100,   // safety gap between two vertical steps
+  followAlpha: 0.25,        // vertical anchor drift correction while under threshold
+  flashLifeMs: 500,
+};
+
+// sensitivity slider maps 10-100% onto these ranges: higher % = shorter
+// drag needed per rotate/drop step, a shorter cooldown between steps, and
+// less hand travel needed to slide the piece across the whole board
+const SENSITIVITY_RANGE = {
+  verticalStepRatio: { atMin: 0.9, atMax: 0.15 },
+  cooldownMs: { atMin: 220, atMax: 60 },
+  handspansForFullBoard: { atMin: 14, atMax: 3 },
+};
+
+/* =========================================================================
+   CANVASES / DOM
+   ========================================================================= */
+const boardCanvas = document.getElementById('tetrisCanvas');
+const boardCtx = boardCanvas.getContext('2d');
+const flashCanvas = document.getElementById('gestureFlash');
+const flashCtx = flashCanvas.getContext('2d');
+const webcamVideo = document.getElementById('webcamVideo');
+const overlayCanvas = document.getElementById('handOverlay');
+const overlayContext = overlayCanvas.getContext('2d');
+const hud = document.getElementById('hud');
+const sensitivitySlider = document.getElementById('sensitivitySlider');
+const sensitivityValueLabel = document.getElementById('sensitivityValue');
+
+let sensitivityPercent = parseInt(sensitivitySlider.value, 10);
+function applySensitivity() {
+  const t = (sensitivityPercent - 10) / 90;   // slider is 10-100
+  const { verticalStepRatio, cooldownMs, handspansForFullBoard } = SENSITIVITY_RANGE;
+  GRAB.verticalStepRatio = verticalStepRatio.atMin + t * (verticalStepRatio.atMax - verticalStepRatio.atMin);
+  GRAB.minStepCooldownMs = cooldownMs.atMin + t * (cooldownMs.atMax - cooldownMs.atMin);
+  GRAB.handspansForFullBoard = handspansForFullBoard.atMin + t * (handspansForFullBoard.atMax - handspansForFullBoard.atMin);
+  sensitivityValueLabel.textContent = sensitivityPercent + '%';
+  sensitivitySlider.value = sensitivityPercent;
+}
+sensitivitySlider.addEventListener('input', () => {
+  sensitivityPercent = parseInt(sensitivitySlider.value, 10);
+  applySensitivity();
+});
+applySensitivity();
+
+let cellSize = 28, boardPxX = 40, boardPxY = 40;
+
+function resizeCanvases() {
+  boardCanvas.width = window.innerWidth;
+  boardCanvas.height = window.innerHeight;
+  flashCanvas.width = window.innerWidth;
+  flashCanvas.height = window.innerHeight;
+  const availH = window.innerHeight - 60;
+  const availW = window.innerWidth * 0.62;   // leave room left of the camera
+  cellSize = Math.max(10, Math.floor(Math.min(availH / BOARD.rows, availW / BOARD.cols)));
+  boardPxX = Math.floor((window.innerWidth * 0.55) - (cellSize * BOARD.cols) / 2);
+  boardPxY = Math.floor((window.innerHeight - cellSize * BOARD.rows) / 2);
+}
+window.addEventListener('resize', resizeCanvases);
+resizeCanvases();
+
+/* =========================================================================
+   GAME STATE
+   ========================================================================= */
+function makeEmptyGrid() {
+  return Array.from({ length: BOARD.rows }, () => Array(BOARD.cols).fill(null));
+}
+let grid = makeEmptyGrid();
+let bag = [];
+let current = null;
+let nextType = null;
+let score = 0, linesCleared = 0, level = 1;
+let dropTimerMs = 0;
+let gameOver = false;
+let paused = false;
+let pieceJustSpawned = false;   // lets an in-progress grab re-anchor to the new piece
+
+function refillBag() {
+  bag = PIECE_TYPES.slice();
+  for (let i = bag.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [bag[i], bag[j]] = [bag[j], bag[i]];
+  }
+}
+function drawFromBag() {
+  if (bag.length === 0) refillBag();
+  return bag.pop();
+}
+
+function spawnPiece(type) {
+  return { type, rot: 0, x: 3, y: -1 };
+}
+
+function cellsFor(type, rot, px, py) {
+  return SHAPES[type][((rot % 4) + 4) % 4].map(([cx, cy]) => [px + cx, py + cy]);
+}
+
+function collides(type, rot, px, py) {
+  for (const [x, y] of cellsFor(type, rot, px, py)) {
+    if (x < 0 || x >= BOARD.cols || y >= BOARD.rows) return true;
+    if (y >= 0 && grid[y][x]) return true;
+  }
+  return false;
+}
+
+function startGame() {
+  grid = makeEmptyGrid();
+  score = 0; linesCleared = 0; level = 1; dropTimerMs = 0;
+  gameOver = false; paused = false;
+  bag = []; refillBag();
+  current = spawnPiece(drawFromBag());
+  nextType = drawFromBag();
+}
+
+function spawnNext() {
+  current = spawnPiece(nextType);
+  nextType = drawFromBag();
+  pieceJustSpawned = true;
+  if (collides(current.type, current.rot, current.x, current.y)) {
+    gameOver = true;
+  }
+}
+
+function tryMove(dx, dy) {
+  if (gameOver || paused || !current) return false;
+  if (!collides(current.type, current.rot, current.x + dx, current.y + dy)) {
+    current.x += dx; current.y += dy;
+    return true;
+  }
+  return false;
+}
+
+function tryRotate() {
+  if (gameOver || paused || !current) return false;
+  const newRot = current.rot + 1;
+  for (const kick of [0, -1, 1, -2, 2]) {
+    if (!collides(current.type, newRot, current.x + kick, current.y)) {
+      current.rot = newRot;
+      current.x += kick;
+      return true;
+    }
+  }
+  return false;
+}
+
+function ghostDropY() {
+  let gy = current.y;
+  while (!collides(current.type, current.rot, current.x, gy + 1)) gy++;
+  return gy;
+}
+
+function lockPiece() {
+  for (const [x, y] of cellsFor(current.type, current.rot, current.x, current.y)) {
+    if (y >= 0) grid[y][x] = current.type;
+  }
+  clearLines();
+  spawnNext();
+}
+
+function hardDrop() {
+  if (gameOver || paused || !current) return;
+  let dropped = 0;
+  while (tryMove(0, 1)) dropped++;
+  score += dropped * 2;
+  lockPiece();
+}
+
+function clearLines() {
+  let cleared = 0;
+  for (let y = BOARD.rows - 1; y >= 0; y--) {
+    if (grid[y].every(cell => cell)) {
+      grid.splice(y, 1);
+      grid.unshift(Array(BOARD.cols).fill(null));
+      cleared++;
+      y++;
+    }
+  }
+  if (cleared > 0) {
+    score += SCORE_TABLE[cleared] * level;
+    linesCleared += cleared;
+    level = Math.floor(linesCleared / 10) + 1;
+  }
+}
+
+function update(deltaMs) {
+  if (gameOver || paused || !current) return;
+  dropTimerMs += deltaMs;
+  const dropIntervalMs = Math.max(120, 800 - (level - 1) * 60);
+  if (dropTimerMs > dropIntervalMs) {
+    dropTimerMs = 0;
+    if (!tryMove(0, 1)) lockPiece();
+  }
+}
+
+/* =========================================================================
+   RENDER
+   ========================================================================= */
+function drawCell(x, y, color, alpha, outlineOnly) {
+  const px = boardPxX + x * cellSize;
+  const py = boardPxY + y * cellSize;
+  boardCtx.globalAlpha = alpha;
+  if (outlineOnly) {
+    boardCtx.strokeStyle = color;
+    boardCtx.lineWidth = 2;
+    boardCtx.strokeRect(px + 2, py + 2, cellSize - 4, cellSize - 4);
+  } else {
+    boardCtx.fillStyle = color;
+    boardCtx.fillRect(px + 1, py + 1, cellSize - 2, cellSize - 2);
+  }
+  boardCtx.globalAlpha = 1;
+}
+
+function drawPreview(type, originX, originY, scale) {
+  if (!type) return;
+  const shape = SHAPES[type][0];
+  boardCtx.fillStyle = 'rgba(255,255,255,0.08)';
+  boardCtx.fillRect(originX, originY, scale * 4, scale * 4);
+  boardCtx.fillStyle = COLORS[type];
+  for (const [cx, cy] of shape) {
+    boardCtx.fillRect(originX + cx * scale + 1, originY + cy * scale + 1, scale - 2, scale - 2);
+  }
+}
+
+function renderBoard() {
+  boardCtx.clearRect(0, 0, boardCanvas.width, boardCanvas.height);
+
+  // board frame
+  boardCtx.fillStyle = 'rgba(255,255,255,0.03)';
+  boardCtx.fillRect(boardPxX, boardPxY, cellSize * BOARD.cols, cellSize * BOARD.rows);
+  boardCtx.strokeStyle = 'rgba(168,217,160,0.35)';
+  boardCtx.lineWidth = 2;
+  boardCtx.strokeRect(boardPxX, boardPxY, cellSize * BOARD.cols, cellSize * BOARD.rows);
+
+  // grid lines
+  boardCtx.strokeStyle = 'rgba(255,255,255,0.05)';
+  boardCtx.lineWidth = 1;
+  for (let x = 1; x < BOARD.cols; x++) {
+    boardCtx.beginPath();
+    boardCtx.moveTo(boardPxX + x * cellSize, boardPxY);
+    boardCtx.lineTo(boardPxX + x * cellSize, boardPxY + cellSize * BOARD.rows);
+    boardCtx.stroke();
+  }
+  for (let y = 1; y < BOARD.rows; y++) {
+    boardCtx.beginPath();
+    boardCtx.moveTo(boardPxX, boardPxY + y * cellSize);
+    boardCtx.lineTo(boardPxX + cellSize * BOARD.cols, boardPxY + y * cellSize);
+    boardCtx.stroke();
+  }
+
+  // locked cells
+  for (let y = 0; y < BOARD.rows; y++) {
+    for (let x = 0; x < BOARD.cols; x++) {
+      if (grid[y][x]) drawCell(x, y, COLORS[grid[y][x]], 1, false);
+    }
+  }
+
+  if (current) {
+    // ghost piece — shows where the piece would land at the bottom
+    const gy = ghostDropY();
+    for (const [x, y] of cellsFor(current.type, current.rot, current.x, gy)) {
+      if (y >= 0) drawCell(x, y, COLORS[current.type], 0.9, true);
+    }
+    for (const [x, y] of cellsFor(current.type, current.rot, current.x, gy)) {
+      if (y >= 0) drawCell(x, y, COLORS[current.type], 0.16, false);
+    }
+    // active piece
+    for (const [x, y] of cellsFor(current.type, current.rot, current.x, current.y)) {
+      if (y >= 0) drawCell(x, y, COLORS[current.type], 1, false);
+    }
+  }
+
+  // next piece preview
+  boardCtx.fillStyle = '#a8d9a0';
+  boardCtx.font = 'bold 14px monospace';
+  boardCtx.fillText('NEXT', boardPxX + cellSize * BOARD.cols + 24, boardPxY + 16);
+  drawPreview(nextType, boardPxX + cellSize * BOARD.cols + 24, boardPxY + 26, Math.min(cellSize, 24));
+
+  if (gameOver) {
+    boardCtx.fillStyle = 'rgba(0,0,0,0.6)';
+    boardCtx.fillRect(boardPxX, boardPxY, cellSize * BOARD.cols, cellSize * BOARD.rows);
+    boardCtx.fillStyle = '#ff6b6b';
+    boardCtx.font = 'bold 22px monospace';
+    boardCtx.textAlign = 'center';
+    boardCtx.fillText('GAME OVER', boardPxX + cellSize * BOARD.cols / 2, boardPxY + cellSize * BOARD.rows / 2 - 10);
+    boardCtx.font = '14px monospace';
+    boardCtx.fillStyle = '#a8d9a0';
+    boardCtx.fillText('press R to restart', boardPxX + cellSize * BOARD.cols / 2, boardPxY + cellSize * BOARD.rows / 2 + 16);
+    boardCtx.textAlign = 'left';
+  } else if (paused) {
+    boardCtx.fillStyle = 'rgba(0,0,0,0.5)';
+    boardCtx.fillRect(boardPxX, boardPxY, cellSize * BOARD.cols, cellSize * BOARD.rows);
+    boardCtx.fillStyle = '#f5c400';
+    boardCtx.font = 'bold 20px monospace';
+    boardCtx.textAlign = 'center';
+    boardCtx.fillText('PAUSED', boardPxX + cellSize * BOARD.cols / 2, boardPxY + cellSize * BOARD.rows / 2);
+    boardCtx.textAlign = 'left';
+  }
+}
+
+/* =========================================================================
+   GESTURE FLASH — brief on-screen confirmation when a swipe fires
+   ========================================================================= */
+const flashes = [];
+const FLASH_LABEL = { left: '← LEFT', right: 'RIGHT →', drop: '↓ DROP', rotate: '↻ ROTATE' };
+function pushFlash(name) {
+  flashes.push({ name, start: performance.now() });
+}
+function renderFlashes() {
+  flashCtx.clearRect(0, 0, flashCanvas.width, flashCanvas.height);
+  const now = performance.now();
+  for (let i = flashes.length - 1; i >= 0; i--) {
+    const age = now - flashes[i].start;
+    if (age > GRAB.flashLifeMs) { flashes.splice(i, 1); continue; }
+    const t = age / GRAB.flashLifeMs;
+    flashCtx.globalAlpha = 1 - t;
+    flashCtx.fillStyle = '#ffcf5e';
+    flashCtx.font = `bold ${36 + t * 14}px monospace`;
+    flashCtx.textAlign = 'center';
+    flashCtx.fillText(FLASH_LABEL[flashes[i].name] || '', boardPxX + cellSize * BOARD.cols / 2,
+      boardPxY - 20 - t * 10);
+  }
+  flashCtx.globalAlpha = 1;
+  flashCtx.textAlign = 'left';
+}
+
+/* =========================================================================
+   HAND TRACKING (MediaPipe) — same scaffolding as the tulip field demo
+   ========================================================================= */
+let handLandmarker = null;
+let trackerStatus = 'loading…';
+
+async function initWebcamAndHands() {
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 1280, height: 720 } });
+    webcamVideo.srcObject = stream;
+    await webcamVideo.play().catch(() => {});
+  } catch (mediaError) {
+    trackerStatus = 'no camera (' + (mediaError?.name || 'error') + ')';
+    console.warn('webcam unavailable — keyboard controls still work', mediaError);
+    return;
+  }
+  try {
+    const filesetResolver = await FilesetResolver.forVisionTasks(
+      'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm');
+    const trackerOptions = {
+      baseOptions: {
+        modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task',
+        delegate: 'GPU',
+      },
+      numHands: 2,
+      runningMode: 'VIDEO',
+    };
+    try {
+      handLandmarker = await HandLandmarker.createFromOptions(filesetResolver, trackerOptions);
+    } catch (gpuError) {
+      console.warn('GPU delegate failed, retrying with CPU', gpuError);
+      trackerOptions.baseOptions.delegate = 'CPU';
+      handLandmarker = await HandLandmarker.createFromOptions(filesetResolver, trackerOptions);
+    }
+    trackerStatus = 'ready (' + trackerOptions.baseOptions.delegate + ')';
+  } catch (handError) {
+    trackerStatus = 'FAILED: ' + (handError?.message || handError).toString().slice(0, 60);
+    console.error('hand tracker failed to load — keyboard controls still work', handError);
+  }
+}
+initWebcamAndHands();
+
+const HAND_CONNECTIONS = [
+  [0,1],[1,2],[2,3],[3,4],
+  [0,5],[5,6],[6,7],[7,8],
+  [5,9],[9,10],[10,11],[11,12],
+  [9,13],[13,14],[14,15],[15,16],
+  [13,17],[17,18],[18,19],[19,20],
+  [0,17],
+];
+
+// index, middle, ring, pinky: [tip, knuckle/MCP] landmark index pairs
+const CURL_FINGERS = [[8, 5], [12, 9], [16, 13], [20, 17]];
+
+function isFist(landmarks) {
+  const wrist = landmarks[0];
+  let curledCount = 0;
+  for (const [tipIdx, mcpIdx] of CURL_FINGERS) {
+    const tip = landmarks[tipIdx], mcp = landmarks[mcpIdx];
+    const tipDist = Math.hypot(tip.x - wrist.x, tip.y - wrist.y);
+    const mcpDist = Math.hypot(mcp.x - wrist.x, mcp.y - wrist.y);
+    if (tipDist / Math.max(mcpDist, 1e-6) < FIST.curlRatioThreshold) curledCount++;
+  }
+  return curledCount >= FIST.fingersRequired;
+}
+
+/* =========================================================================
+   GRAB STATE MACHINE — close your fist to grab, then drag it.
+   LEFT/RIGHT is a continuous slide: the piece's column tracks your fist's
+   horizontal offset from the point where you grabbed, so one grab can carry
+   it all the way across the board. UP/DOWN stay discrete steps (rotate /
+   hard-drop) measured relative to the hand's own wrist-to-knuckle length,
+   so they work the same near or far from the camera. Dropping re-locks
+   itself so one long downward drag can't chain-drop several pieces.
+   ========================================================================= */
+let grabActive = false;
+let grabStartPoint = null;    // fixed for the whole grab — horizontal reference
+let grabStartPieceX = 0;      // piece column at the moment of the grab
+let verticalAnchor = null;    // resets after each rotate/drop step
+let dropArmed = true;
+let stepCooldownMs = 0;
+let lastGesture = '';
+let lastGestureAt = 0;
+let handsDetectedCount = 0;
+
+function triggerGesture(name) {
+  lastGesture = name;
+  lastGestureAt = performance.now();
+  pushFlash(name);
+  if (gameOver || paused) return;
+  if (name === 'rotate') tryRotate();
+  else if (name === 'drop') hardDrop();
+}
+
+// slide the piece as close to targetX as collisions allow, one column at a
+// time — this both clamps to the board and stops it sliding into terrain
+function slideTowardColumn(targetX) {
+  if (!current) return;
+  targetX = Math.max(0, Math.min(BOARD.cols - 1, targetX));
+  const direction = targetX > current.x ? 1 : targetX < current.x ? -1 : 0;
+  while (direction !== 0 && current.x !== targetX) {
+    if (!tryMove(direction, 0)) break;
+  }
+}
+
+function processControlHand(landmarks, deltaMs) {
+  const wrist = landmarks[0], knuckle = landmarks[9];
+  const handScale = Math.hypot(wrist.x - knuckle.x, wrist.y - knuckle.y);
+  if (handScale < 1e-5) return;
+
+  // mirror x to match what's shown on screen (video is mirrored via CSS)
+  const screenX = 1 - (wrist.x + knuckle.x) / 2;
+  const screenY = (wrist.y + knuckle.y) / 2;
+
+  if (stepCooldownMs > 0) stepCooldownMs = Math.max(0, stepCooldownMs - deltaMs);
+
+  if (!isFist(landmarks)) {
+    grabActive = false;
+    grabStartPoint = null;
+    verticalAnchor = null;
+    dropArmed = true;   // releasing the fist re-arms the next drop
+    return;
+  }
+
+  if (!grabActive) {
+    grabActive = true;
+    grabStartPoint = { x: screenX, y: screenY };
+    grabStartPieceX = current ? current.x : 0;
+    verticalAnchor = screenY;
+    return;
+  }
+
+  if (!current || gameOver || paused) return;
+
+  // a new piece spawned mid-grab (drop, or gravity) — re-anchor so it
+  // doesn't jump sideways to match hand movement made before it existed
+  if (pieceJustSpawned) {
+    grabStartPoint = { x: screenX, y: screenY };
+    grabStartPieceX = current.x;
+    pieceJustSpawned = false;
+  }
+
+  // LEFT/RIGHT — continuous: piece column follows hand offset from grab start
+  const handspansMoved = (screenX - grabStartPoint.x) / handScale;
+  const columnDelta = Math.round(
+    (handspansMoved / GRAB.handspansForFullBoard) * (BOARD.cols - 1));
+  slideTowardColumn(grabStartPieceX + columnDelta);
+
+  // UP/DOWN — discrete steps: rotate / hard-drop
+  const dy = screenY - verticalAnchor;
+  const verticalRatio = Math.abs(dy) / handScale;
+
+  if (stepCooldownMs <= 0 && verticalRatio > GRAB.verticalStepRatio) {
+    const direction = dy > 0 ? 'drop' : 'rotate';
+    verticalAnchor = screenY;
+    if (direction === 'drop' && !dropArmed) {
+      // drop already used this grab — require release + re-grab to drop again
+    } else {
+      triggerGesture(direction);
+      stepCooldownMs = GRAB.minStepCooldownMs;
+      if (direction === 'drop') dropArmed = false;
+    }
+  } else {
+    verticalAnchor += dy * GRAB.followAlpha;
+  }
+}
+
+function drawHandOverlay(handsFound, handednessList) {
+  if (webcamVideo.videoWidth === 0) return;
+  const overlayWidth = 640;
+  const overlayHeight = Math.round(overlayWidth * webcamVideo.videoHeight / webcamVideo.videoWidth);
+  if (overlayCanvas.width !== overlayWidth || overlayCanvas.height !== overlayHeight) {
+    overlayCanvas.width = overlayWidth;
+    overlayCanvas.height = overlayHeight;
+  }
+  overlayContext.clearRect(0, 0, overlayWidth, overlayHeight);
+  const drawnWidth = overlayWidth, drawnHeight = overlayHeight;
+
+  for (let handIndex = 0; handIndex < handsFound.length; handIndex++) {
+    const landmarks = handsFound[handIndex];
+    const isControlHand = handsFound.length === 1;
+    const fisted = isFist(landmarks);
+    const handColor = isControlHand ? (fisted ? '#ffcf5e' : '#43e97b') : '#ff4d6d';
+    const toScreenX = (landmark) => (1 - landmark.x) * drawnWidth;
+    const toScreenY = (landmark) => landmark.y * drawnHeight;
+
+    overlayContext.globalAlpha = 0.75;
+    overlayContext.strokeStyle = handColor;
+    overlayContext.lineWidth = 2;
+    overlayContext.beginPath();
+    for (const [fromIdx, toIdx] of HAND_CONNECTIONS) {
+      overlayContext.moveTo(toScreenX(landmarks[fromIdx]), toScreenY(landmarks[fromIdx]));
+      overlayContext.lineTo(toScreenX(landmarks[toIdx]), toScreenY(landmarks[toIdx]));
+    }
+    overlayContext.stroke();
+
+    overlayContext.fillStyle = handColor;
+    for (const landmark of landmarks) {
+      overlayContext.beginPath();
+      overlayContext.arc(toScreenX(landmark), toScreenY(landmark), 3, 0, Math.PI * 2);
+      overlayContext.fill();
+    }
+
+    // palm center: midpoint of wrist and middle-knuckle (same point used
+    // for grab tracking below)
+    const wrist = landmarks[0], knuckle = landmarks[9];
+    const palmX = (toScreenX(wrist) + toScreenX(knuckle)) / 2;
+    const palmY = (toScreenY(wrist) + toScreenY(knuckle)) / 2;
+
+    overlayContext.globalAlpha = 1;
+    if (isControlHand && fisted) {
+      // if we're actively dragging, draw the grab-start -> current line so
+      // the total slide distance since grabbing is visible
+      if (grabActive && grabStartPoint) {
+        const anchorPxX = grabStartPoint.x * drawnWidth;
+        const anchorPxY = grabStartPoint.y * drawnHeight;
+        overlayContext.strokeStyle = '#ffcf5e';
+        overlayContext.lineWidth = 3;
+        overlayContext.beginPath();
+        overlayContext.moveTo(anchorPxX, anchorPxY);
+        overlayContext.lineTo(palmX, palmY);
+        overlayContext.stroke();
+        overlayContext.fillStyle = 'rgba(255,207,94,0.5)';
+        overlayContext.beginPath();
+        overlayContext.arc(anchorPxX, anchorPxY, 5, 0, Math.PI * 2);
+        overlayContext.fill();
+      }
+      overlayContext.fillStyle = '#ffcf5e';
+      overlayContext.beginPath();
+      overlayContext.arc(palmX, palmY, 14, 0, Math.PI * 2);
+      overlayContext.fill();
+      overlayContext.font = 'bold 16px monospace';
+      overlayContext.textAlign = 'center';
+      overlayContext.fillStyle = '#241a05';
+      overlayContext.fillText('GRAB', palmX, palmY + 5);
+    } else {
+      overlayContext.strokeStyle = isControlHand ? '#43e97b' : '#ff4d6d';
+      overlayContext.lineWidth = 2;
+      overlayContext.beginPath();
+      overlayContext.arc(palmX, palmY, 10, 0, Math.PI * 2);
+      overlayContext.stroke();
+      if (isControlHand) {
+        overlayContext.font = 'bold 14px monospace';
+        overlayContext.textAlign = 'center';
+        overlayContext.fillStyle = '#fff';
+        overlayContext.fillText('open', palmX, palmY - 16);
+      }
+    }
+  }
+}
+
+function readHands(deltaMs) {
+  if (!handLandmarker || webcamVideo.readyState < 2) {
+    handsDetectedCount = 0;
+    grabActive = false;
+    return;
+  }
+  let result;
+  try {
+    result = handLandmarker.detectForVideo(webcamVideo, performance.now());
+  } catch (detectError) {
+    trackerStatus = 'detect error: ' + (detectError?.message || '').slice(0, 40);
+    handsDetectedCount = 0;
+    grabActive = false;
+    return;
+  }
+  const handsFound = result.landmarks || [];
+  const handednessList = result.handedness || result.handednesses || [];
+  handsDetectedCount = handsFound.length;
+
+  // control only engages with exactly one hand in frame — keeps the grab
+  // anchor from jumping between two hands mid-drag
+  if (handsFound.length === 1) {
+    processControlHand(handsFound[0], deltaMs);
+  } else {
+    grabActive = false;
+  }
+  drawHandOverlay(handsFound, handednessList);
+}
+
+/* =========================================================================
+   KEYBOARD FALLBACK — works whether or not the camera is available
+   ========================================================================= */
+window.addEventListener('keydown', (keyEvent) => {
+  if (keyEvent.key === 'ArrowLeft') tryMove(-1, 0);
+  else if (keyEvent.key === 'ArrowRight') tryMove(1, 0);
+  else if (keyEvent.key === 'ArrowUp') tryRotate();
+  else if (keyEvent.key === 'ArrowDown' || keyEvent.key === ' ') { keyEvent.preventDefault(); hardDrop(); }
+  else if (keyEvent.key === 'p' || keyEvent.key === 'P') { if (!gameOver) paused = !paused; }
+  else if (keyEvent.key === 'r' || keyEvent.key === 'R') { if (gameOver) startGame(); }
+  else if (keyEvent.key === 'h' || keyEvent.key === 'H') {
+    hud.style.display = hud.style.display === 'none' ? 'block' : 'none';
+  }
+  else if (keyEvent.key === '[') {
+    sensitivityPercent = Math.max(10, sensitivityPercent - 5);
+    applySensitivity();
+  }
+  else if (keyEvent.key === ']') {
+    sensitivityPercent = Math.min(100, sensitivityPercent + 5);
+    applySensitivity();
+  }
+});
+
+/* =========================================================================
+   MAIN LOOP
+   ========================================================================= */
+startGame();
+let lastFrameTime = performance.now();
+let lastHandReadTime = 0;
+
+function animate() {
+  requestAnimationFrame(animate);
+  const now = performance.now();
+  const deltaMs = Math.min(now - lastFrameTime, 250);
+  lastFrameTime = now;
+
+  if (now - lastHandReadTime > 1000 / 30) {
+    readHands(now - lastHandReadTime);
+    lastHandReadTime = now;
+  }
+  update(deltaMs);
+  renderBoard();
+  renderFlashes();
+
+  hud.textContent =
+    `GESTURE TETRIS   [arrows] move/rotate/drop  [P] pause  [R] restart  [H] hide  [/] sensitivity\n` +
+    `make a fist to grab, then: ←/→ slide the piece   ↑ rotate   ↓ drop   (show ONE hand)\n` +
+    `score: ${score}   lines: ${linesCleared}   level: ${level}   sensitivity: ${sensitivityPercent}%\n` +
+    `grabbing: ${grabActive ? 'yes' : 'no'}   last gesture: ${lastGesture || '–'}   ` +
+    `hands: ${handsDetectedCount}   tracker: ${trackerStatus}`;
+}
+animate();
+</script>
+</body>
+</html>
